@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -137,6 +139,7 @@ func main() {
 	c = mustCreateClient(svc.paymentSvcAddr)
 	svc.paymentSvcClient = pb.NewPaymentServiceClient(c)
 	defer c.Close()
+	go svc.processPendingPayments()
 
 	svc.kafkaBrokerSvcAddr = os.Getenv("KAFKA_ADDR")
 
@@ -257,8 +260,14 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	totalPriceFloat, _ := strconv.ParseFloat(fmt.Sprintf("%d.%02d", total.GetUnits(), total.GetNanos()/10000000), 64)
 
 	chargeStart := time.Now()
-	txID, err := cs.chargeCard(ctx, total, req.CreditCard)
+	paymentStatus := paymentPaid
+	txID, err := cs.chargeCardWithin(ctx, total, req.CreditCard, paymentTimeout)
 	chargeDurationMs := time.Since(chargeStart).Milliseconds()
+	if errors.Is(err, errPaymentBusy) {
+		// accept the order now and charge it in the background, like a large retailer would
+		paymentStatus = paymentPending
+		err = nil
+	}
 	if err != nil {
 		logger.ErrorContext(ctx, "failed to charge card: "+err.Error(),
 			slog.Any("error", err),
@@ -271,16 +280,31 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		return nil, status.Errorf(codes.Internal, "failed to charge card: %+v", err)
 	}
 
-	span.AddEvent("charged",
-		trace.WithAttributes(attribute.String("demo.payment.transaction.id", txID)))
-	logger.LogAttrs(
-		ctx,
-		slog.LevelInfo, fmt.Sprintf("Payment charged: transaction %s in %d ms", txID, chargeDurationMs),
-		slog.String("demo.payment.transaction.id", txID),
-		slog.Float64("demo.order.amount", totalPriceFloat),
-	)
+	span.SetAttributes(attribute.String("app.payment.status", paymentStatus))
+	if paymentStatus == paymentPending {
+		span.AddEvent("payment pending")
+		logger.LogAttrs(
+			ctx,
+			slog.LevelInfo, fmt.Sprintf("Payment gateway busy after %d ms: order %s accepted with payment pending", chargeDurationMs, orderID.String()),
+			slog.String("demo.order.id", orderID.String()),
+			slog.Float64("demo.order.amount", totalPriceFloat),
+		)
+	} else {
+		span.AddEvent("charged",
+			trace.WithAttributes(attribute.String("demo.payment.transaction.id", txID)))
+		logger.LogAttrs(
+			ctx,
+			slog.LevelInfo, fmt.Sprintf("Payment charged: transaction %s in %d ms", txID, chargeDurationMs),
+			slog.String("demo.payment.transaction.id", txID),
+			slog.Float64("demo.order.amount", totalPriceFloat),
+		)
+	}
 
-	shippingTrackingID, err := cs.shipOrder(ctx, req.Address, prep.cartItems)
+	// an order ships once it is paid; pending orders ship when the background charge succeeds
+	shippingTrackingID := ""
+	if paymentStatus == paymentPaid {
+		shippingTrackingID, err = cs.shipOrder(ctx, req.Address, prep.cartItems)
+	}
 	if err != nil {
 		logger.ErrorContext(ctx, "failed to ship order: "+err.Error(),
 			slog.Any("error", err),
@@ -292,7 +316,9 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		return nil, status.Errorf(codes.Unavailable, "shipping error: %+v", err)
 	}
 	shippingTrackingAttribute := attribute.String("demo.shipping.tracking.id", shippingTrackingID)
-	span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
+	if paymentStatus == paymentPaid {
+		span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
+	}
 
 	_ = cs.emptyUserCart(ctx, req.UserId)
 
@@ -302,6 +328,7 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		ShippingCost:       prep.shippingCostLocalized,
 		ShippingAddress:    req.Address,
 		Items:              prep.orderItems,
+		PaymentStatus:      paymentStatus,
 	}
 
 	shippingCostFloat, _ := strconv.ParseFloat(fmt.Sprintf("%d.%02d", prep.shippingCostLocalized.GetUnits(), prep.shippingCostLocalized.GetNanos()/10000000), 64)
@@ -322,6 +349,19 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		slog.String("demo.shipping.tracking.id", shippingTrackingID),
 		slog.String("user.id", req.UserId),
 	)
+
+	if paymentStatus == paymentPending {
+		enqueuePendingPayment(&pendingPayment{
+			orderID: orderID.String(),
+			email:   req.Email,
+			amount:  total,
+			card:    req.CreditCard,
+			address: req.Address,
+			items:   prep.cartItems,
+			order:   orderResult,
+		})
+		return &pb.PlaceOrderResponse{Order: orderResult}, nil
+	}
 
 	if err := cs.sendOrderConfirmation(ctx, req.Email, orderResult); err != nil {
 		logger.WarnContext(ctx, "failed to send order confirmation: "+err.Error(),
@@ -345,6 +385,147 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
 	return resp, nil
+}
+
+const (
+	paymentPaid    = "paid"
+	paymentPending = "pending"
+	// how long a checkout waits for the payment gateway before accepting the order with payment pending
+	paymentTimeout = 8 * time.Second
+	// how many times a pending payment is retried before the order is given up
+	maxPaymentAttempts = 30
+	// how long the retry job waits after a batch in which no payment went through
+	paymentRetryBackoff = 2 * time.Second
+	// the retry job paces its charges so a gateway that is just recovering isn't flooded
+	paymentRetryPace = 2 * time.Second
+)
+
+var errPaymentBusy = errors.New("payment gateway busy")
+
+// paymentSlots caps concurrent calls to the payment gateway.
+var paymentSlots = make(chan struct{}, 4)
+
+// chargeCardWithin charges the card if the payment gateway answers within limit.
+// It returns errPaymentBusy when no gateway slot frees up in time, the charge doesn't finish in time,
+// or the gateway is unreachable: the order can still be accepted and charged later.
+func (cs *checkout) chargeCardWithin(ctx context.Context, amount *pb.Money, paymentInfo *pb.CreditCardInfo, limit time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	select {
+	case paymentSlots <- struct{}{}:
+		defer func() { <-paymentSlots }()
+	case <-ctx.Done():
+		return "", errPaymentBusy
+	}
+	txID, err := cs.chargeCard(ctx, amount, paymentInfo)
+	if err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || status.Code(err) == codes.Unavailable) {
+		return "", errPaymentBusy
+	}
+	return txID, err
+}
+
+type pendingPayment struct {
+	orderID  string
+	email    string
+	amount   *pb.Money
+	card     *pb.CreditCardInfo
+	address  *pb.Address
+	items    []*pb.CartItem
+	order    *pb.OrderResult
+	txID     string
+	attempts int
+}
+
+var (
+	pendingMu       sync.Mutex
+	pendingPayments []*pendingPayment
+)
+
+func enqueuePendingPayment(p *pendingPayment) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	pendingPayments = append(pendingPayments, p)
+}
+
+// processPendingPayments charges orders that were accepted while the payment gateway was busy,
+// then ships them and sends the confirmation email.
+// It reserves the gateway for the whole batch, so retries aren't starved by live checkouts.
+func (cs *checkout) processPendingPayments() {
+	for {
+		pendingMu.Lock()
+		batch := pendingPayments
+		pendingPayments = nil
+		pendingMu.Unlock()
+		if len(batch) == 0 {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+
+		ctx, span := tracer.Start(context.Background(), "processPendingPayments",
+			trace.WithAttributes(attribute.Int("app.payment.pending", len(batch))))
+		for i := 0; i < cap(paymentSlots); i++ {
+			paymentSlots <- struct{}{}
+		}
+		var retry []*pendingPayment
+		settled := 0
+		for i, p := range batch {
+			if i > 0 {
+				time.Sleep(paymentRetryPace)
+			}
+			p.attempts++
+			err := cs.settlePendingPayment(ctx, p)
+			if err == nil {
+				settled++
+				continue
+			}
+			if p.attempts < maxPaymentAttempts {
+				retry = append(retry, p)
+				continue
+			}
+			logger.ErrorContext(ctx, fmt.Sprintf("payment for order %s failed after %d attempts: %v", p.orderID, p.attempts, err),
+				slog.String("demo.order.id", p.orderID))
+		}
+		for i := 0; i < cap(paymentSlots); i++ {
+			<-paymentSlots
+		}
+		span.SetAttributes(attribute.Int("app.payment.settled", settled))
+		span.End()
+
+		pendingMu.Lock()
+		pendingPayments = append(retry, pendingPayments...)
+		pendingMu.Unlock()
+		if settled == 0 {
+			time.Sleep(paymentRetryBackoff) // the gateway is still down
+		}
+	}
+}
+
+// settlePendingPayment charges one pending order, ships it and emails the confirmation.
+func (cs *checkout) settlePendingPayment(ctx context.Context, p *pendingPayment) error {
+	if p.txID == "" {
+		txID, err := cs.chargeCard(ctx, p.amount, p.card)
+		if err != nil {
+			return err
+		}
+		p.txID = txID
+		logger.InfoContext(ctx, fmt.Sprintf("Pending payment charged: order %s, transaction %s", p.orderID, txID),
+			slog.String("demo.order.id", p.orderID),
+			slog.String("demo.payment.transaction.id", txID))
+	}
+
+	trackingID, err := cs.shipOrder(ctx, p.address, p.items)
+	if err != nil {
+		return err
+	}
+	p.order.ShippingTrackingId = trackingID
+	p.order.PaymentStatus = paymentPaid
+
+	if err := cs.sendOrderConfirmation(ctx, p.email, p.order); err != nil {
+		logger.WarnContext(ctx, "failed to send order confirmation: "+err.Error(),
+			slog.Any("error", err),
+			slog.String("demo.order.id", p.orderID))
+	}
+	return nil
 }
 
 type orderPrep struct {

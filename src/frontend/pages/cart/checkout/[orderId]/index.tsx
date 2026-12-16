@@ -18,7 +18,8 @@ import { IProductCheckout } from '../../../../types/Cart';
 
 const Checkout: NextPage = () => {
   const { query } = useRouter();
-  const { orderId, items = [], shippingAddress, shippingCost = { units: 0, currencyCode: 'USD', nanos: 0 } } = JSON.parse((query.order || '{}') as string) as IProductCheckout;
+  const { orderId, items = [], shippingAddress, shippingCost = { units: 0, currencyCode: 'USD', nanos: 0 }, paymentStatus } = JSON.parse((query.order || '{}') as string) as IProductCheckout;
+  const paymentPending = paymentStatus === 'pending';
 
   const orderTotal = useMemo<Money>(() => {
     const itemsTotal = items.reduce((acc, { item, cost = { units: 0, nanos: 0, currencyCode: 'USD' } }) => {
@@ -51,8 +52,12 @@ const Checkout: NextPage = () => {
         <S.Checkout>
           <S.Container>
             <S.LeftColumn>
-              <S.Title>Your order is complete!</S.Title>
-              <S.Subtitle>We&apos;ve sent you a confirmation email.</S.Subtitle>
+              <S.Title>{paymentPending ? 'Your order has been placed!' : 'Your order is complete!'}</S.Title>
+              <S.Subtitle>
+                {paymentPending
+                  ? 'Payment pending: we\'re confirming your payment and will email you once it goes through.'
+                  : 'We\'ve sent you a confirmation email.'}
+              </S.Subtitle>
               <S.OrderInfo>
                 <S.InfoLabel>Order ID:</S.InfoLabel>
                 <S.InfoValue>{orderId}</S.InfoValue>

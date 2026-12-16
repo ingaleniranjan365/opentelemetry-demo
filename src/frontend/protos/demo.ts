@@ -175,6 +175,8 @@ export interface OrderResult {
   shippingCost: Money | undefined;
   shippingAddress: Address | undefined;
   items: OrderItem[];
+  /** "paid", or "pending" when the order was accepted while the payment gateway was busy */
+  paymentStatus: string;
 }
 
 export interface SendOrderConfirmationRequest {
@@ -2433,7 +2435,14 @@ export const OrderItem: MessageFns<OrderItem> = {
 };
 
 function createBaseOrderResult(): OrderResult {
-  return { orderId: "", shippingTrackingId: "", shippingCost: undefined, shippingAddress: undefined, items: [] };
+  return {
+    orderId: "",
+    shippingTrackingId: "",
+    shippingCost: undefined,
+    shippingAddress: undefined,
+    items: [],
+    paymentStatus: "",
+  };
 }
 
 export const OrderResult: MessageFns<OrderResult> = {
@@ -2452,6 +2461,9 @@ export const OrderResult: MessageFns<OrderResult> = {
     }
     for (const v of message.items) {
       OrderItem.encode(v!, writer.uint32(42).fork()).join();
+    }
+    if (message.paymentStatus !== "") {
+      writer.uint32(50).string(message.paymentStatus);
     }
     return writer;
   },
@@ -2509,6 +2521,14 @@ export const OrderResult: MessageFns<OrderResult> = {
             message.items.push(OrderItem.decode(reader, reader.uint32()));
             continue;
           }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.paymentStatus = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2546,6 +2566,11 @@ export const OrderResult: MessageFns<OrderResult> = {
       items: globalThis.Array.isArray(object?.items)
         ? object.items.map((e: any) => OrderItem.fromJSON(e))
         : [],
+      paymentStatus: isSet(object.paymentStatus)
+        ? globalThis.String(object.paymentStatus)
+        : isSet(object.payment_status)
+        ? globalThis.String(object.payment_status)
+        : "",
     };
   },
 
@@ -2566,6 +2591,9 @@ export const OrderResult: MessageFns<OrderResult> = {
     if (message.items?.length) {
       obj.items = message.items.map((e) => OrderItem.toJSON(e));
     }
+    if (message.paymentStatus !== "") {
+      obj.paymentStatus = message.paymentStatus;
+    }
     return obj;
   },
 
@@ -2583,6 +2611,7 @@ export const OrderResult: MessageFns<OrderResult> = {
       ? Address.fromPartial(object.shippingAddress)
       : undefined;
     message.items = object.items?.map((e) => OrderItem.fromPartial(e)) || [];
+    message.paymentStatus = object.paymentStatus ?? "";
     return message;
   },
 };
