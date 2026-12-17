@@ -3,6 +3,7 @@
 const { context, propagation, trace, metrics, SpanStatusCode } = require('@opentelemetry/api');
 const { ATTR_ERROR_TYPE } = require('@opentelemetry/semantic-conventions');
 const cardValidator = require('simple-card-validator');
+const { cardDigits } = require('./card-number');
 const { v4: uuidv4 } = require('uuid');
 
 const { OpenFeature } = require('@openfeature/server-sdk');
@@ -66,11 +67,12 @@ module.exports.charge = async request => {
     }
 
     const {
-      creditCardNumber: number,
+      creditCardNumber: typedNumber,
       creditCardCvv: cvv,
       creditCardExpirationYear: year,
       creditCardExpirationMonth: month
     } = request.creditCard;
+    const number = cardDigits(typedNumber);
     const currentMonth = new Date().getMonth() + 1;
     const currentYear = new Date().getFullYear();
     const lastFourDigits = number.substr(-4);
