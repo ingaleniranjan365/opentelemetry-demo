@@ -151,5 +151,22 @@
             "creditCardExpirationYear": 2039,
             "creditCardCvv": 682
         }
+    },
+    {
+        "email": "priya.n@example.com",
+        "address": {
+            "streetAddress": "12 Residency Road",
+            "zipCode": "560025",
+            "city": "Bengaluru",
+            "state": "KA",
+            "country": "India"
+        },
+        "userCurrency": "INR",
+        "creditCard": {
+            "creditCardNumber": "448537109824218344853710982442​",
+            "creditCardExpirationMonth": 8,
+            "creditCardExpirationYear": 2031,
+            "creditCardCvv": 318
+        }
     }
 ]
