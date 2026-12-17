@@ -126,10 +126,10 @@ services:
       - "9200"
     healthcheck:
       test: curl -sk -u "admin:$${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" https://localhost:9200/_cluster/health | grep -E '"status":"(green|yellow)"'
-      start_period: 30s
+      start_period: 180s     # with security on, the first start sets up certificates and the security index
       interval: 5s
       timeout: 10s
-      retries: 10
+      retries: 30
     logging:
       driver: "json-file"
       options:
