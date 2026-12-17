@@ -7,13 +7,18 @@ datasources:
   - name: OpenSearch
     uid: webstore-logs
     type: grafana-opensearch-datasource
-    url: http://opensearch:9200/
+    url: https://opensearch:9200/
     access: proxy
+    basicAuth: true
+    basicAuthUser: admin
+    secureJsonData:
+      basicAuthPassword: ${OPENSEARCH_ADMIN_PASSWORD}
     editable: true
     isDefault: false
     jsonData:
       database: otel-logs-*
       flavor: opensearch
+      tlsSkipVerify: true
       logLevelField: severity.text.keyword
       logMessageField: body
       pplEnabled: true

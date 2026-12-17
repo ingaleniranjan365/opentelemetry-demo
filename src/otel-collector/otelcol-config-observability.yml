@@ -33,9 +33,11 @@ exporters:
     logs_index: otel-logs
     logs_index_time_format: "yyyy-MM-dd"
     http:
-      endpoint: "http://opensearch:9200"
+      endpoint: "https://opensearch:9200"
+      auth:
+        authenticator: basicauth/opensearch
       tls:
-        insecure: true
+        insecure_skip_verify: true
     sending_queue:
       batch:
   otlp_grpc/firepit:
@@ -44,6 +46,10 @@ exporters:
       insecure: true
 
 extensions:
+  basicauth/opensearch:
+    client_auth:
+      username: admin
+      password: ${env:OPENSEARCH_ADMIN_PASSWORD}
   opamp:
     server:
       ws:
@@ -62,7 +68,7 @@ extensions:
         demo.collector.role: gateway
 
 service:
-  extensions: [file_storage/valkey, opamp]
+  extensions: [file_storage/valkey, opamp, basicauth/opensearch]
   pipelines:
     traces:
       exporters: [debug, otlp_grpc/jaeger, span_metrics]
